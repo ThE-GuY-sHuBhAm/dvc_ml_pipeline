@@ -1,5 +1,23 @@
+# Python 3.11.9. Match the verified text-v2 and WP-06 runtime.
+blinker==1.9.0
+click==8.3.1
+colorama==0.4.6
 Flask==3.1.2
-mlflow==3.8.1
-nltk==3.9.2
-numpy==2.4.2
-pandas<3.0.0
+itsdangerous==2.2.0
+Jinja2==3.1.6
+joblib==1.5.3
+MarkupSafe==3.0.3
+nltk==3.10.4
+numpy==2.4.1
+pandas==2.3.3
+python-dateutil==2.9.0.post0
+pytz==2025.2
+PyYAML==6.0.3
+regex==2026.1.15
+scikit-learn==1.8.0
+scipy==1.17.0
+six==1.17.0
+threadpoolctl==3.6.0
+tqdm==4.67.1
+tzdata==2025.3
+Werkzeug==3.1.5

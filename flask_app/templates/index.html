@@ -1,36 +1,140 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Movie Sentiment Analysis</title>
-    <style>
-        body { font-family: sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }
-        textarea { width: 100%; height: 100px; margin-bottom: 10px; }
-        .result { margin-top: 20px; padding: 15px; border-radius: 5px; }
-        .positive { background-color: #d4edda; color: #155724; }
-        .negative { background-color: #f8d7da; color: #721c24; }
-    </style>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Movie Sentiment Analysis · IMDb review analyzer</title>
+  <link rel="icon" href="{{ url_for('static', filename='film.svg') }}">
+  <link rel="stylesheet" href="{{ url_for('static', filename='analyzer.css') }}">
+  <script defer src="{{ url_for('static', filename='analyzer.js') }}"></script>
 </head>
 <body>
-    <h1>Movie Review Sentiment Analyzer</h1>
-    
-    <form action="/predict" method="post">
-        <label for="text">Enter a movie review:</label><br>
-        <textarea name="text" id="text" required placeholder="Type your review here..."></textarea><br>
-        <button type="submit">Analyze Sentiment</button>
-    </form>
+  <a class="skip" href="#review">Skip to review</a>
+  <header>
+    <div class="wrap bar">
+      <a class="brand" href="{{ url_for('home') }}">
+        <img src="{{ url_for('static', filename='film.svg') }}" width="36" height="36" alt="">
+        Movie Sentiment
+      </a>
+      <nav aria-label="Main">
+        <a href="#pipeline">How it works</a>
+        <button type="button" id="about" aria-haspopup="dialog" hidden>
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-5m0-3v.1"/></svg>
+          About
+        </button>
+      </nav>
+    </div>
+  </header>
 
-    {% if result is not none %}
-        <div class="result {% if result == 1 %}positive{% else %}negative{% endif %}">
-            <h2>Prediction: 
-                {% if result == 1 %}
-                    🌟 Positive
-                {% else %}
-                    💀 Negative
-                {% endif %}
-            </h2>
+  <main class="wrap">
+    <section class="hero" aria-labelledby="title">
+      <div>
+        <p class="eyebrow">IMDb review analyzer</p>
+        <h1 id="title">What’s the sentiment?</h1>
+        <p class="lead">Enter a movie review to see if the model reads it as positive or negative.</p>
+      </div>
+      <img class="art" alt="" src="{{ url_for('static', filename='cinema.svg') }}" width="340" height="210">
+    </section>
+
+    <div class="workspace">
+      <form method="post" action="{{ url_for('predict') }}" id="analyzer" autocomplete="off">
+        <div class="section-head">
+          <label for="review">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="m17 3 4 4-10 10-5 1 1-5Z" transform="translate(2 -1) scale(.91)"/></svg>
+            Your review
+          </label>
+          <button type="reset" id="clear">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M19 7v12a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7M3 6h18M9 6V3h6v3m-5 4v7m4-7v7"/></svg>
+            Clear
+          </button>
         </div>
-    {% endif %}
+        <div class="editor">
+          <textarea id="review" name="text" rows="6" required autocomplete="off" spellcheck="false"
+            aria-describedby="limit feedback" aria-keyshortcuts="Control+Enter Meta+Enter"
+            placeholder="Write or paste a movie review here…"></textarea>
+          <div class="meta">
+            <span id="shortcut" hidden><kbd id="modifier">Ctrl</kbd> + <kbd>Enter</kbd> to analyze</span>
+            <span id="limit"><span id="count"></span>10,000 characters<span id="maximum"> maximum</span></span>
+          </div>
+        </div>
+        <p id="feedback" role="alert" aria-atomic="true"></p>
+        <div class="actions">
+          <button id="example" type="button" hidden>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h2c6 0 8 12 14 12h2m-3-3 3 3-3 3M3 18h2c2 0 3-1 5-4m4-5c2-3 3-3 5-3h2m-3-3 3 3-3 3"/></svg>
+            Try an example
+          </button>
+          <button type="submit" id="analyze" class="primary">
+            <span id="verb">Analyze sentiment</span>
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+          </button>
+        </div>
+      </form>
+
+      <section class="results" aria-labelledby="result-title">
+        <h2 class="section-head" id="result-title">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20V11m5.3 9V4m5.4 16V8m5.3 12v-5" stroke-width="2.6"/></svg>
+          Analysis result
+        </h2>
+        <div class="output" role="status" aria-live="polite" aria-atomic="true">
+          <div class="message" id="waiting"{% if result is not none %} hidden{% endif %}>
+            <svg viewBox="0 0 124 90" width="118" height="86" aria-hidden="true">
+              <g stroke-linecap="round" stroke-linejoin="round">
+                <path fill="#e0e6ff" stroke="#8d9fe8" stroke-width="2.3" d="M71 30h23a14 14 0 0 1 14 14v14a13 13 0 0 1-9 12l1 11-14-10H71a14 14 0 0 1-14-14V44a14 14 0 0 1 14-14Z"/>
+                <path d="M81 59q6-6 12 0m-12-12v2m12-2v2" stroke="#7186d3" stroke-width="3" fill="none"/>
+                <path fill="#fff" stroke="#6077dd" stroke-width="2.6" d="M34 13h26a15 15 0 0 1 15 15v17a15 15 0 0 1-15 15H46L30 72l1-12a15 15 0 0 1-12-15V28a15 15 0 0 1 15-15Z"/>
+                <path d="M37 41q10 12 20 0m-19-12v3m18-3v3" stroke="#526bce" stroke-width="3.5" fill="none"/>
+                <path d="M86 5v12m-6-6h12M7 52v8m-4-4h8m102-33v7m-3.5-3.5h7" stroke-width="2.3" stroke="#a3b1ec"/>
+              </g>
+            </svg>
+            <h3>Awaiting your review</h3>
+            <p>The predicted sentiment and probability scores will appear here.</p>
+          </div>
+          <div class="message" id="loading" hidden>
+            <span class="spinner" aria-hidden="true"></span>
+            <h3>Analyzing your review…</h3>
+          </div>
+          <div class="message" id="failure" hidden>
+            <h3 id="failure-title"></h3>
+            <p id="failure-help"></p>
+          </div>
+          <div id="prediction" data-label="{{ result if result is not none else '' }}"{% if result is none %} hidden{% endif %}>
+            <div class="verdict">
+              <h3 id="sentiment">{% if result is not none %}{{ 'Positive' if result == 1 else 'Negative' }}{% endif %}</h3>
+              <span id="label">{% if result is not none %}Class {{ result }}{% endif %}</span>
+            </div>
+            <div id="probabilities" hidden>
+              <div class="value"><span>Predicted class probability</span><strong id="confidence"></strong></div>
+              <meter id="meter" min="0" max="1" aria-label="Predicted class probability"></meter>
+              <div class="value"><span>Positive probability</span><strong id="positive"></strong></div>
+              <p>Model probabilities are estimates. They don’t guarantee a correct prediction.</p>
+            </div>
+            <a href="{{ url_for('home') }}" id="again">Analyze another review <span aria-hidden="true">→</span></a>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section id="pipeline" aria-labelledby="how" tabindex="-1">
+      <h2 id="how">How it works</h2>
+      <ol>
+        <li><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20 14a3 3 0 0 1-3 3H9l-5 4V6a3 3 0 0 1 3-3h10a3 3 0 0 1 3 3Z"/><path d="M8 8h8m-8 4h5"/></svg>Review input</li>
+        <li><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 6h10m4 0h4M3 12h4m4 0h10M3 18h9m4 0h5"/><circle cx="15" cy="6" r="2"/><circle cx="9" cy="12" r="2"/><circle cx="14" cy="18" r="2"/></svg>text-v2 preprocessing</li>
+        <li><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>TF-IDF</li>
+        <li><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><path d="M12 8v4m-7 4v-4h14v4"/></svg>Gradient Boosting classifier</li>
+        <li><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M8 14q4 5 8 0M9 9v1m6-1v1"/></svg>Sentiment prediction</li>
+      </ol>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>Movie Sentiment · An independent project using IMDb reviews</span>
+    <span>Built with Flask &amp; scikit-learn</span>
+  </footer>
+  <dialog id="details" aria-labelledby="about-title">
+    <form method="dialog"><button autofocus aria-label="Close" class="close">×</button></form>
+    <h2 id="about-title">About Movie Sentiment</h2>
+    <p>This project explores sentiment in IMDb movie reviews. It predicts whether a review expresses a positive or negative opinion.</p>
+    <p>The text-v2 preprocessor cleans the review and keeps negation. TF-IDF assigns weights to terms, then a Gradient Boosting classifier predicts a class and estimates probabilities.</p>
+    <p>Mixed opinions and sarcasm can be difficult to interpret. The score describes the model’s prediction about the review.</p>
+  </dialog>
 </body>
 </html>

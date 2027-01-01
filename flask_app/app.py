@@ -1,172 +1,152 @@
-from flask import Flask, render_template, request
-import mlflow
-import pickle
+"""Local Flask application for the approved IMDb serving contract."""
+
 import os
-import pandas as pd
-import numpy as np
-import re
-import string
-import nltk
-from nltk.corpus import stopwords
-from nltk.stem import WordNetLemmatizer
-from mlflow.tracking import MlflowClient
+from time import perf_counter
+from uuid import uuid4
 
-# ---------------------------------------------------------
-# 1. ROBUST NLTK SETUP
-# ---------------------------------------------------------
-# We download 'omw-1.4' too, which is often needed for Lemmatizer
-resources = ['stopwords', 'wordnet', 'omw-1.4']
-for resource in resources:
+from flask import Flask, jsonify, render_template, request
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge, UnsupportedMediaType
+
+from flask_app.serving import InvalidReview, ServingError, load_serving_bundle, predict_review
+from review_text.resources import ResourceError
+
+
+MAX_BODY_BYTES = 64 * 1024
+MAX_REVIEW_CHARS = 10_000
+
+
+def _review_input():
+    if request.content_length is not None and request.content_length > MAX_BODY_BYTES:
+        raise RequestEntityTooLarge()
+    if request.is_json:
+        try:
+            body = request.get_json()
+        except (BadRequest, RecursionError):
+            raise InvalidReview("invalid_json") from None
+        if not isinstance(body, dict):
+            raise InvalidReview("invalid_body")
+        if "review" not in body:
+            raise InvalidReview("missing_review")
+        text = body["review"]
+    elif request.mimetype in {"application/x-www-form-urlencoded", "multipart/form-data"}:
+        fields = request.form.getlist("text")
+        if not fields:
+            raise InvalidReview("missing_review")
+        if len(fields) != 1 or request.files:
+            raise InvalidReview("invalid_body")
+        text = fields[0]
+    else:
+        raise UnsupportedMediaType()
+
+    if not isinstance(text, str):
+        raise InvalidReview("invalid_review_type")
+    if len(text) > MAX_REVIEW_CHARS:
+        raise RequestEntityTooLarge()
+    if not text.strip():
+        raise InvalidReview("empty_review")
     try:
-        nltk.data.find(f'corpora/{resource}')
-    except LookupError:
-        nltk.download(resource)
-
-# ---------------------------------------------------------
-# 2. PREPROCESSING FUNCTIONS (Fixed Logic Order)
-# ---------------------------------------------------------
-def lower_case(text):
-    return text.lower()
-
-def removing_urls(text):
-    url_pattern = re.compile(r'https?://\S+|www\.\S+')
-    return url_pattern.sub(r'', text)
-
-def removing_punctuations(text):
-    # Remove punctuation
-    text = re.sub('[%s]' % re.escape(string.punctuation), ' ', text)
-    # Remove extra spaces
-    text = re.sub(r'\s+', ' ', text).strip()
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise InvalidReview("invalid_review") from None
     return text
 
-def removing_numbers(text):
-    return ''.join([char for char in text if not char.isdigit()])
 
-def remove_stop_words(text):
-    stop_words = set(stopwords.words("english"))
-    return " ".join([word for word in text.split() if word not in stop_words])
-
-def lemmatization(text):
-    lemmatizer = WordNetLemmatizer()
-    return " ".join([lemmatizer.lemmatize(word) for word in text.split()])
-
-def normalize_text(text):
-    # 1. Clean noise first
-    text = lower_case(text)
-    text = removing_urls(text)
-    text = removing_punctuations(text) # Important: remove punct BEFORE stop words
-    text = removing_numbers(text)
-    
-    # 2. Semantic processing
-    text = remove_stop_words(text)
-    text = lemmatization(text)
-    return text
-
-# ---------------------------------------------------------
-# 3. MLFLOW & DAGSHUB SETUP
-# ---------------------------------------------------------
-dagshub_token = os.getenv("DAGSHUB_PAT")
-if not dagshub_token:
-    raise EnvironmentError("DAGSHUB_PAT environment variable is not set")
-
-os.environ["MLFLOW_TRACKING_USERNAME"] = "ThE-GuY-sHuBhAm"
-os.environ["MLFLOW_TRACKING_PASSWORD"] = dagshub_token
-
-dagshub_url = "https://dagshub.com"
-repo_owner = "ThE-GuY-sHuBhAm"
-repo_name = "dvc_ml_pipeline"
-mlflow.set_tracking_uri(f'{dagshub_url}/{repo_owner}/{repo_name}.mlflow')
-
-app = Flask(__name__)
-
-# ---------------------------------------------------------
-# 4. LOAD MODEL & VECTORIZER (From Registry Backup)
-# ---------------------------------------------------------
-print("⏳ Connecting to Model Registry...")
-client = MlflowClient()
-
-# We look for "Staging" because that's where we put the working model
-try:
-    latest_versions = client.get_latest_versions("model", stages=["Staging"])
-    if not latest_versions:
-        # Fallback to None only if Staging is empty
-        latest_versions = client.get_latest_versions("model", stages=["None"])
-    
-    if not latest_versions:
-        raise Exception("No models found in Registry.")
-
-    run_id = latest_versions[0].run_id
-    print(f"📥 Downloading artifacts from Run ID: {run_id}...")
-
-    # Download the backup folder containing BOTH pickles
-    local_path = mlflow.artifacts.download_artifacts(
-        run_id=run_id, 
-        artifact_path="model_backup"
-    )
-    
-    # Load Model
-    model_path = os.path.join(local_path, "model.pkl")
-    with open(model_path, "rb") as f:
-        model = pickle.load(f)
-        
-    # Load Vectorizer (From the same run!)
-    vec_path = os.path.join(local_path, "vectorizer.pkl")
-    if not os.path.exists(vec_path):
-        # Fallback for older runs where vectorizer wasn't uploaded
-        print("⚠️ Vectorizer not found in run. Attempting local fallback...")
-        vec_path = 'ml-pipeline-imdb-movies-review/models/vectorizer.pkl'
-        
-    with open(vec_path, "rb") as f:
-        vectorizer = pickle.load(f)
-        
-    print("✅ Model and Vectorizer loaded successfully!")
-
-except Exception as e:
-    print(f"❌ Critical Error Loading Model: {e}")
-    # We don't exit here so Flask can still start (showing error in logs)
-
-# ---------------------------------------------------------
-# 5. FLASK ROUTES
-# ---------------------------------------------------------
-@app.route('/')
-def home():
-    return render_template('index.html', result=None)
-
-@app.route('/predict', methods=['POST'])
-def predict():
+def create_app(settings=None):
+    """Initialize once per worker. An explicit mapping replaces environment settings."""
+    app = Flask(__name__)
+    app.config.update(DEBUG=False, MAX_CONTENT_LENGTH=MAX_BODY_BYTES, MAX_FORM_PARTS=4)
+    active = None
+    release = "-"
     try:
-        original_text = request.form['text']
-        
-        # 1. Preprocess
-        clean_text = normalize_text(original_text)
-        
-        # DEBUG LOGS
-        print("\n" + "="*30)
-        print(f"INPUT: {original_text}")
-        print(f"CLEAN: {clean_text}")
+        loaded = load_serving_bundle(os.environ if settings is None else settings)
+        release = loaded.metadata.manifest["release_id"]
+        active = loaded
+        app.logger.info("serving_ready release=%s", release)
+    except ServingError as exc:
+        app.logger.error("serving_unavailable category=%s", exc)
+    except Exception:
+        app.logger.error("serving_unavailable category=initialization_failed")
 
-        # 2. Vectorize
-        features = vectorizer.transform([clean_text])
-        
-        # DEBUG LOGS
-        print(f"VECTOR SUM: {features.sum()}")
-        if features.sum() == 0:
-            print("⚠️ WARNING: Vector is empty! Prediction will be default (Positive).")
+    @app.after_request
+    def prevent_stale_responses(response):
+        if request.endpoint in {"predict", "ready", "live"}:
+            response.cache_control.no_store = True
+        return response
 
-        # 3. Predict (Using numpy array directly)
-        # Note: We use .toarray() because GradientBoosting expects dense or array-like
-        prediction = model.predict(features.toarray())[0]
-        proba = model.predict_proba(features.toarray())[0]
-        
-        print(f"PREDICTION: {prediction}")
-        print(f"PROBABILITY: {proba}") # e.g., [0.1, 0.9]
-        print("="*30 + "\n")
+    @app.get("/")
+    def home():
+        return render_template("index.html", result=None)
 
-        return render_template('index.html', result=prediction)
-    
-    except Exception as e:
-        print(f"Prediction Error: {e}")
-        return render_template('index.html', result=None)
+    @app.get("/health/live")
+    def live():
+        return jsonify(status="alive")
+
+    @app.get("/health/ready")
+    def ready():
+        if active is None:
+            return jsonify(status="not_ready"), 503
+        return jsonify(status="ready")
+
+    @app.post("/predict")
+    def predict():
+        nonlocal active
+        started = perf_counter()
+        request_id = uuid4().hex
+
+        def finish(response, status=200, category="ok"):
+            response = app.make_response((response, status))
+            response.headers["X-Request-ID"] = request_id
+            log = app.logger.error if status >= 500 else app.logger.info
+            log("prediction request_id=%s status=%d duration_ms=%.2f release=%s category=%s",
+                request_id, status, (perf_counter() - started) * 1000, release, category)
+            return response
+
+        def error(code, status):
+            return finish(jsonify(error={"code": code}), status, code)
+
+        try:
+            review = _review_input()
+        except InvalidReview as exc:
+            return error(str(exc), 400)
+        except RequestEntityTooLarge:
+            return error("request_too_large", 413)
+        except UnsupportedMediaType:
+            return error("unsupported_media_type", 415)
+        except (BadRequest, ValueError, OSError):
+            return error("invalid_body", 400)
+
+        bundle = active
+        if bundle is None:
+            return error("model_not_ready", 503)
+        try:
+            result = predict_review(bundle, review)
+        except InvalidReview as exc:
+            return error(str(exc), 400)
+        except ResourceError:
+            active = None
+            return error("resources_unavailable", 503)
+        except Exception:
+            # Do not log input, exception text or tracebacks containing user text.
+            active = None
+            return error("inference_failed", 500)
+
+        if request.is_json:
+            return finish(jsonify(result))
+        return finish(render_template("index.html", result=result["label"]))
+
+    return app
+
+
+app = create_app()
+
 
 if __name__ == "__main__":
-    app.run(debug=True, host="0.0.0.0")
+    from werkzeug.serving import WSGIRequestHandler
+
+    class PrivateRequestHandler(WSGIRequestHandler):
+        def log_request(self, code="-", size="-"):
+            # Application logs already record status. Omit URLs and query strings.
+            pass
+
+    app.run(host="127.0.0.1", debug=False, use_reloader=False,
+            request_handler=PrivateRequestHandler)
