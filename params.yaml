@@ -1,5 +1,12 @@
 data_ingestion:
+  dataset_kind: imdb
+  expected_rows: 50000
   test_size: 0.20
+  random_state: 42
+
+data_preprocessing:
+  preprocessing_version: text-v2
+  nltk_version: "3.10.4"
 
 feature_engineering:
   max_features: 10000
@@ -10,3 +17,8 @@ feature_engineering:
 model_building:
   n_estimators: 100
   learning_rate: 0.1
+  cv_folds: 5
+  random_state: 42
+
+model_evaluation:
+  positive_label: 1

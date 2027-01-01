@@ -1,109 +1,38 @@
-import pandas as pd
-import numpy as np
-import os
-from sklearn.model_selection import StratifiedKFold, cross_val_score
-import yaml
-import logging
-from sklearn.ensemble import GradientBoostingClassifier
-import pickle
-import mlflow
-import mlflow.sklearn
-from typing import Tuple
+"""Select by grouped text CV and fit the final reference pipeline on training only."""
 
+import math
+from pathlib import Path
+import sys
 
-logger = logging.getLogger('model_building')
-logger.setLevel('DEBUG')
+# DVC invokes this file by path, so include the repository root for shared code.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-console_handler = logging.StreamHandler()
-console_handler.setLevel('DEBUG')
+import pipeline_contract as contract
+from training_workflow import fit_training
 
-file_handler = logging.FileHandler('model_building.log')
-file_handler.setLevel('ERROR')
-
-formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-console_handler.setFormatter(formatter)
-file_handler.setFormatter(formatter)
-
-logger.addHandler(console_handler)
-logger.addHandler(file_handler)
-
-def load_params(params_path: str) -> dict:
-    """Load parameters from a YAML file."""
-    try:
-        with open(params_path, 'r') as file:
-            params = yaml.safe_load(file)
-        logger.debug('Parameters retrieved from %s', params_path)
-        return params
-    except FileNotFoundError:
-        logger.error('File not found: %s', params_path)
-        raise
-    except yaml.YAMLError as e:
-        logger.error('YAML error: %s', e)
-        raise
-    except Exception as e:
-        logger.error('Unexpected error: %s', e)
-        raise
-
-def load_data(file_path: str) -> pd.DataFrame:
-    """Load data from a CSV file."""
-    try:
-        df = pd.read_csv(file_path)
-        logger.debug('Data loaded from %s', file_path)
-        return df
-    except pd.errors.ParserError as e:
-        logger.error('Failed to parse the CSV file: %s', e)
-        raise
-    except Exception as e:
-        logger.error('Unexpected error occurred while loading the data: %s', e)
-        raise
-
-def train_model(X_train: np.ndarray, y_train: np.ndarray, params: dict) -> Tuple[GradientBoostingClassifier, float]:
-    """Train the Gradient Boosting model."""
-    try:
-        clf = GradientBoostingClassifier(n_estimators=params['n_estimators'], learning_rate=params['learning_rate'])
-        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
-        cv_scores = cross_val_score(clf,X_train,y_train,cv=skf,scoring="f1")
-        mean_cv = np.mean(cv_scores)
-        logger.debug('Cross-validation scores: %s', cv_scores)
-        logger.debug('Mean cross-validation score: %s', mean_cv)
-        clf.fit(X_train, y_train)
-        logger.debug('Model training completed')
-        return clf, mean_cv
-    except Exception as e:
-        logger.error('Error during model training: %s', e)
-        raise
-
-def save_model(model, file_path: str) -> None:
-    """Save the trained model"""
-    try:
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        with open(file_path, 'wb') as file:
-            pickle.dump(model, file)
-        logger.debug('Model saved to %s', file_path)
-    except Exception as e:
-        logger.error('Error occurred while saving the model: %s', e)
-        raise
 
 def main():
-    try:
-        params = load_params('params.yaml')['model_building']
+    params = contract.settings(
+        "model_building", n_estimators=int, learning_rate=float, cv_folds=int, random_state=int
+    )
+    if (params["n_estimators"] < 1 or params["cv_folds"] < 2
+            or not 0 < params["learning_rate"] < math.inf
+            or not 0 <= params["random_state"] < 2**32):
+        raise contract.ContractError("Invalid model_building hyperparameters in params.yaml")
 
-        train_data = load_data('ml-pipeline-imdb-movies-review/data/processed/train_tfidf.csv')
-        X_train = train_data.iloc[:, :-1].values
-        y_train = train_data.iloc[:, -1].values
+    features = contract.settings("feature_engineering", max_features=int, ngram_range=list)
+    contract.validate_tfidf(features)
+    inputs = contract.hashes(*contract.TRAINING_INPUTS)
+    metadata = contract.read_json(contract.PREPROCESSING)
+    frame = contract.read_reviews(contract.CLEAN_TRAIN, "train", metadata)
+    final, pair, receipt = fit_training(frame, metadata, params, features)
+    for path in (contract.MODEL, contract.VECTORIZER):
+        with contract.output(path) as temp:
+            temp.write_bytes(pair[path.name])
+    contract.write_json(contract.FIT, {**receipt, "inputs": inputs})
+    return final, receipt
 
-        clf, cv_score = train_model(X_train, y_train, params)
-        
-        save_model(clf, 'ml-pipeline-imdb-movies-review/models/model.pkl')
 
-        mlflow.log_param("n_estimators", params["n_estimators"])
-        mlflow.log_param("learning_rate", params["learning_rate"])
-        mlflow.log_metric("cv_score_f1", cv_score)
-
-
-    except Exception as e:
-        logger.error('Failed to complete the model building process: %s', e)
-        print(f"Error: {e}")
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    contract.cli(main)

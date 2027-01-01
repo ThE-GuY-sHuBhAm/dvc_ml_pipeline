@@ -1,131 +1,99 @@
-import pandas as pd
-import numpy as np
-import os
-import yaml
-import logging
-import pickle  
-from sklearn.feature_extraction.text import TfidfVectorizer
-import mlflow
+"""Export ordered CSR partitions with the frozen final training vectorizer."""
 
-logger = logging.getLogger('feature_engineering')
-logger.setLevel('DEBUG')
+from pathlib import Path
+import pickle
+import sys
 
-console_handler = logging.StreamHandler()
-console_handler.setLevel('DEBUG')
+from scipy import sparse
 
-file_handler = logging.FileHandler('feature_engineering.log')
-file_handler.setLevel('ERROR')
+# DVC invokes this file by path, so include the repository root for shared code.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-console_handler.setFormatter(formatter)
-file_handler.setFormatter(formatter)
+import model_manifest as schema
+import pipeline_contract as contract
+import sparse_features as storage
 
-logger.addHandler(console_handler)
-logger.addHandler(file_handler)
 
-def load_params(params_path: str) -> dict:
-    """Load parameters from a YAML file."""
-    try:
-        with open(params_path, 'r') as file:
-            params = yaml.safe_load(file)
-        logger.debug('Parameters retrieved from %s', params_path)
-        return params
-    except FileNotFoundError:
-        logger.error('File not found: %s', params_path)
-        raise
-    except yaml.YAMLError as e:
-        logger.error('YAML error: %s', e)
-        raise
-    except Exception as e:
-        logger.error('Unexpected error: %s', e)
-        raise
+def apply_tfidf(train_data, test_data, vectorizer):
+    train = sparse.csr_matrix(vectorizer.transform(train_data["review"]))
+    test = sparse.csr_matrix(vectorizer.transform(test_data["review"]))
+    for matrix in (train, test):
+        matrix.sort_indices()
+    return train, test
 
-def load_data(file_path: str) -> pd.DataFrame:
-    """Load data from a CSV file."""
-    try:
-        df = pd.read_csv(file_path)
-        df.dropna(subset=['review'], inplace=True)
-        logger.debug('Data loaded from %s', file_path)
-        return df
-    except pd.errors.ParserError as e:
-        logger.error('Failed to parse the CSV file: %s', e)
-        raise
-    except Exception as e:
-        logger.error('Unexpected error occurred while loading the data: %s', e)
-        raise
 
-def apply_tfidf(train_data: pd.DataFrame, test_data: pd.DataFrame, max_features: int, ngram_range: tuple) -> tuple:
-    """Apply TfIdf to the data."""
-    try:
-        vectorizer = TfidfVectorizer(max_features=max_features, ngram_range=ngram_range)
+def load_vectorizer(receipt, params):
+    evidence = receipt["bundle_training"]
+    if (receipt["inputs"] != contract.hashes(*contract.TRAINING_INPUTS)
+            or evidence["environment"] != schema.runtime_versions()
+            or evidence["preprocessing_version"] != storage.PREPROCESSING_VERSION):
+        raise contract.ContractError("Training inputs or runtime changed after fit")
+    contract.require_files(contract.VECTORIZER)
+    data = contract.VECTORIZER.read_bytes()
+    if schema.digest(data) != evidence["sha256"][contract.VECTORIZER.name]:
+        raise contract.ContractError("Vectorizer changed since fit")
+    # Local stage outputs only. The WP-06 verifier handles distributed bundles.
+    vectorizer = pickle.loads(data)
+    if (storage.vocabulary_digest(vectorizer) != evidence["features"]["vocabulary_sha256"]
+            or len(vectorizer.vocabulary_) != evidence["features"]["count"]
+            or params != {"max_features": vectorizer.max_features,
+                          "ngram_range": list(vectorizer.ngram_range)}):
+        raise contract.ContractError("Incompatible fitted vectorizer")
+    return vectorizer
 
-        X_train = train_data['review'].values
-        y_train = train_data['sentiment'].values
-        X_test = test_data['review'].values
-        y_test = test_data['sentiment'].values
 
-        X_train_tfidf = vectorizer.fit_transform(X_train)
-        X_test_tfidf = vectorizer.transform(X_test)
+def main() -> None:
+    params = contract.settings("feature_engineering", max_features=int, ngram_range=list)
+    contract.validate_tfidf(params)
+    contract.require_files(contract.CLEAN_TRAIN, contract.CLEAN_TEST, contract.PREPROCESSING)
+    metadata = contract.read_json(contract.PREPROCESSING)
+    if metadata.get("preprocessing_version") != storage.PREPROCESSING_VERSION:
+        raise contract.ContractError("Unrecognized preprocessing version")
+    for key in ("source_sha256", "split_sha256"):
+        contract.require_digest(metadata.get(key), key)
+    training = contract.read_reviews(contract.CLEAN_TRAIN, "train", metadata)
+    testing = contract.read_reviews(contract.CLEAN_TEST, "test", metadata)
+    if set(training.group_id) & set(testing.group_id) or set(training.row_id) & set(testing.row_id):
+        raise contract.ContractError("Overlapping row IDs or duplicate groups")
+    fit = contract.read_json(contract.FIT)
+    for part, frame in (("train", training), ("test", testing)):
+        identity = fit["partitions"][part]
+        if (contract.groups_digest(frame) != identity["groups_sha256"]
+                or contract.order_digest(frame) != identity["order_sha256"]):
+            raise contract.ContractError("Partition changed since fit")
+    vectorizer = load_vectorizer(fit, params)
+    train, test = apply_tfidf(training, testing, vectorizer)
+    vocab_digest = storage.vocabulary_digest(vectorizer)
+    partitions = {}
+    for part, matrix, frame, source in (
+        ("train", train, training, contract.CLEAN_TRAIN),
+        ("test", test, testing, contract.CLEAN_TEST),
+    ):
+        raw_digest = metadata["partitions"][part]["raw_sha256"]
+        contract.require_digest(raw_digest, "raw_sha256")
+        partitions[part] = {
+            **storage.save_partition(part, matrix, frame, len(vectorizer.vocabulary_)),
+            "raw_sha256": raw_digest,
+            "normalized_sha256": metadata["sha256"][source.name],
+        }
 
-        train_df = pd.DataFrame(X_train_tfidf.toarray())
-        train_df['label'] = y_train
+    contract.write_json(contract.FEATURES, {
+        "format": "scipy-csr-npz", "dtype": "float64", "class_map": contract.CLASS_MAP,
+        "params": params, "partitions": partitions, "vocabulary_sha256": vocab_digest,
+        "source_sha256": metadata["source_sha256"], "split_sha256": metadata["split_sha256"],
+        "preprocessing_version": metadata["preprocessing_version"],
+        "preprocessing_sha256": contract.sha256(contract.PREPROCESSING),
+        "sha256": contract.hashes(contract.TRAIN, contract.TRAIN_LABELS, contract.TEST,
+                                  contract.TEST_LABELS, contract.VECTORIZER),
+    })
+    # Seal the earlier fit evidence together with the post-fit sparse outputs.
+    hashes = contract.hashes(*contract.EXPORT_INPUTS)
+    contract.write_json(contract.TRAINING, {
+        "fit": fit, "fit_sha256": contract.sha256(contract.FIT),
+        "sha256": {**hashes, **fit["bundle_training"]["sha256"]},
+    })
 
-        test_df = pd.DataFrame(X_test_tfidf.toarray())
-        test_df['label'] = y_test
 
-        logger.debug('TfIdf applied and data transformed')
-        
-        # RETURN THE VECTORIZER ALSO
-        return train_df, test_df, vectorizer
-    except Exception as e:
-        logger.error('Error during TfIdf transformation: %s', e)
-        raise
-
-def save_data(df: pd.DataFrame, file_path: str) -> None:
-    """Save the dataframe to a CSV file."""
-    try:
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        df.to_csv(file_path, index=False)
-        logger.debug('Data saved to %s', file_path)
-    except Exception as e:
-        logger.error('Unexpected error occurred while saving the data: %s', e)
-        raise
-
-def save_vectorizer(vectorizer, file_path: str) -> None:
-    """Save the vectorizer to a pickle file."""
-    try:
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
-        with open(file_path, 'wb') as file:
-            pickle.dump(vectorizer, file)
-        logger.debug('Vectorizer saved to %s', file_path)
-    except Exception as e:
-        logger.error('Error occurred while saving the vectorizer: %s', e)
-        raise
-
-def main():
-    try:
-        params = load_params('params.yaml')
-        max_features = params['feature_engineering']['max_features']
-        ngram_range = tuple(params['feature_engineering']['ngram_range'])
-
-        train_data = load_data('ml-pipeline-imdb-movies-review/data/interim/train_processed.csv')
-        test_data = load_data('ml-pipeline-imdb-movies-review/data/interim/test_processed.csv')
-
-        # Capture the vectorizer here
-        train_df, test_df, vectorizer = apply_tfidf(train_data, test_data, max_features, ngram_range)
-
-        save_data(train_df, os.path.join("ml-pipeline-imdb-movies-review", "data", "processed", "train_tfidf.csv"))
-        save_data(test_df, os.path.join("ml-pipeline-imdb-movies-review", "data", "processed", "test_tfidf.csv"))
-        
-        # Save the vectorizer to the 'models' folder
-        save_vectorizer(vectorizer, os.path.join("ml-pipeline-imdb-movies-review", "models", "vectorizer.pkl"))
-
-        mlflow.log_param("tfidf_max_features", max_features)
-        mlflow.log_param("tfidf_ngram_range", ngram_range)
-
-    except Exception as e:
-        logger.error('Failed to complete the feature engineering process: %s', e)
-        print(f"Error: {e}")
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    contract.cli(main)

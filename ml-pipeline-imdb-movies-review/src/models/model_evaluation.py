@@ -1,135 +1,119 @@
-import mlflow
-import numpy as np
-import pandas as pd
+"""Evaluate one locally verified classifier. No registry or tracking calls."""
+
+from pathlib import Path
 import pickle
-import json
-from sklearn.metrics import accuracy_score, precision_score, recall_score, roc_auc_score, f1_score, confusion_matrix, ConfusionMatrixDisplay
-import matplotlib.pyplot as plt
-import logging
-import dagshub
-import os
-import mlflow.sklearn
+import sys
 
-# --------------------------------------------------
-# 1. SETUP 
-# --------------------------------------------------
-dagshub_token = os.getenv("DAGSHUB_PAT")
-if not dagshub_token:
-    raise EnvironmentError("DAGSHUB_PAT environment variable is not set")
+import numpy as np
+from sklearn.metrics import (
+    accuracy_score, confusion_matrix, f1_score,
+    precision_score, recall_score, roc_auc_score,
+)
 
-os.environ["MLFLOW_TRACKING_USERNAME"] = "ThE-GuY-sHuBhAm"
-os.environ["MLFLOW_TRACKING_PASSWORD"] = dagshub_token
+# DVC invokes this file by path, so include the repository root for shared code.
+if __name__ == "__main__" and not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
-dagshub_url = "https://dagshub.com"
-repo_owner = "ThE-GuY-sHuBhAm"
-repo_name = "dvc_ml_pipeline"
+import model_manifest as schema
+import pipeline_contract as contract
+import sparse_features as storage
 
-mlflow.set_tracking_uri(f'{dagshub_url}/{repo_owner}/{repo_name}.mlflow')
-mlflow.autolog(disable=True)
 
-# --------------------------------------------------
-# 2. LOGGING CONFIG
-# --------------------------------------------------
-logger = logging.getLogger('model_evaluation')
-logger.setLevel('DEBUG')
-console_handler = logging.StreamHandler()
-formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-console_handler.setFormatter(formatter)
-logger.addHandler(console_handler)
+def verify_inputs() -> tuple[dict, dict]:
+    """Check provenance before deserializing anything from the local workspace."""
+    actual = contract.hashes(*contract.EVALUATION_INPUTS)
+    features = contract.read_json(contract.FEATURES).get("sha256")
+    record = contract.read_json(contract.TRAINING)
+    training = record.get("sha256")
+    if not isinstance(features, dict) or not isinstance(training, dict):
+        raise contract.ContractError("Missing feature or training checksums")
+    for path in (contract.TRAIN, contract.TRAIN_LABELS):
+        digest = features.get(path.name)
+        contract.require_digest(digest, path.name)
+        if training.get(path.name) != digest:
+            raise contract.ContractError("Training matrix or labels do not match the fitted feature set")
+    for receipt, path in (
+        (features, contract.TEST), (features, contract.TEST_LABELS),
+        (features, contract.VECTORIZER), (training, contract.VECTORIZER),
+        (training, contract.MODEL), (training, contract.FEATURES),
+    ):
+        if receipt.get(path.name) != actual[path.name]:
+            raise contract.ContractError(f"Artifact checksum mismatch: {path}")
+    fit = contract.read_json(contract.FIT)
+    if (record.get("fit_sha256") != actual[contract.FIT.name] or record.get("fit") != fit
+            or fit.get("schema_version") != 1):
+        raise contract.ContractError("Fit receipt mismatch")
+    pair = fit["bundle_training"]
+    info = contract.read_json(contract.FEATURES)
+    if (pair["sha256"] != {p.name: actual[p.name] for p in (contract.MODEL, contract.VECTORIZER)}
+            or pair["environment"] != schema.runtime_versions()
+            or pair["features"]["vocabulary_sha256"] != info["vocabulary_sha256"]
+            or pair["dataset"]["test_order_sha256"] != info["partitions"]["test"]["order_sha256"]
+            or pair["dataset"]["train_order_sha256"] != info["partitions"]["train"]["order_sha256"]
+            or fit["inputs"][contract.PREPROCESSING.name] != info["preprocessing_sha256"]):
+        raise contract.ContractError("Feature set or evaluation partition does not match fit")
+    return actual, fit
 
-def load_model(file_path: str):
-    with open(file_path, 'rb') as file:
-        return pickle.load(file)
 
-def load_data(file_path: str):
-    return pd.read_csv(file_path)
+def load_model(file_path: Path):
+    with file_path.open("rb") as stream:
+        return pickle.load(stream)
 
-def evaluate_model(model, X_test, y_test):
-    y_pred = model.predict(X_test)
-    y_proba = model.predict_proba(X_test)[:, 1]
-    
+
+def evaluate_model(model, X_test, y_test, positive_label=1):
+    if set(model.classes_) != {0, 1} or set(y_test) != {0, 1}:
+        raise contract.ContractError("Binary classifier and both test classes are required")
+    if model.n_features_in_ != X_test.shape[1]:
+        raise contract.ContractError("Classifier and test feature dimensions do not match")
+    column = list(model.classes_).index(positive_label)
+    predicted = model.predict(X_test)
+    probability = model.predict_proba(X_test)[:, column]
     metrics = {
-        'accuracy': accuracy_score(y_test, y_pred),
-        'precision': precision_score(y_test, y_pred),
-        'recall': recall_score(y_test, y_pred),
-        'roc_auc': roc_auc_score(y_test, y_proba),
-        'f1_score': f1_score(y_test, y_pred)
+        "accuracy": accuracy_score(y_test, predicted),
+        "precision": precision_score(y_test, predicted, pos_label=positive_label),
+        "recall": recall_score(y_test, predicted, pos_label=positive_label),
+        "roc_auc": roc_auc_score(y_test == positive_label, probability),
+        "f1_score": f1_score(y_test, predicted, pos_label=positive_label),
     }
-    return metrics, y_pred
+    if not all(np.isfinite(value) for value in metrics.values()):
+        raise contract.ContractError("Non-finite evaluation metric")
+    return metrics, predicted
 
-def main():
-    mlflow.set_experiment("dvc-pipeline-imdb-movies-review")
 
-    with mlflow.start_run() as run:
-        try:
-            logger.info("Loading model and data...")
-            model_path = 'ml-pipeline-imdb-movies-review/models/model.pkl'
-            # Define path for vectorizer
-            vectorizer_path = 'ml-pipeline-imdb-movies-review/models/vectorizer.pkl'
-            
-            data_path = 'ml-pipeline-imdb-movies-review/data/processed/test_tfidf.csv'
-            
-            clf = load_model(model_path)
-            test_data = load_data(data_path)
+def save_matrix(labels, predicted) -> None:
+    # Keep the reproducible counts local. Rendering belongs to publication.
+    matrix = confusion_matrix(labels, predicted, labels=[0, 1])
+    contract.write_json(contract.MATRIX, {"labels": [0, 1], "counts": matrix.tolist()})
 
-            X_test = test_data.iloc[:, :-1].values
-            y_test = test_data.iloc[:, -1].values
 
-            metrics, y_pred = evaluate_model(clf, X_test, y_test)
+def main() -> dict:
+    # A failed retry must never leave an earlier success marker eligible.
+    contract.CANDIDATE.unlink(missing_ok=True)
+    params = contract.settings("model_evaluation", positive_label=int)
+    if params["positive_label"] != contract.CLASS_MAP["positive"]:
+        raise contract.ContractError("model_evaluation.positive_label must match the positive class")
+    inputs, fit = verify_inputs()
+    matrix, labels, _ = storage.load_partition("test", inputs)
+    model = load_model(contract.MODEL)
+    metrics, predicted = evaluate_model(model, matrix, labels, **params)
+    contract.write_json(contract.METRICS, metrics)
+    save_matrix(labels, predicted)
+    outputs = contract.hashes(contract.METRICS, contract.MATRIX)
+    report = {
+        "metrics": metrics, "positive_label": params["positive_label"],
+        "test_order_sha256": fit["partitions"]["test"]["order_sha256"],
+        "sha256": {p.name: inputs[p.name] for p in (contract.MODEL, contract.VECTORIZER)},
+    }
+    contract.write_json(contract.CANDIDATE, {
+        "bundle_evaluation": report,
+        "evaluation_sha256": schema.digest(schema.canonical(report)),
+        "evaluation_partition_sha256": fit["partitions"]["test"]["normalized_sha256"],
+        "status": "evaluated",
+        "params": params,
+        "sha256": {**inputs, **outputs},
+    })
+    return report
 
-            mlflow.log_params(clf.get_params())
-            mlflow.log_metrics(metrics)
 
-            metrics_path = 'ml-pipeline-imdb-movies-review/reports/metrics.json'
-            os.makedirs(os.path.dirname(metrics_path), exist_ok=True)
-            with open(metrics_path, 'w') as f:
-                json.dump(metrics, f, indent=4)
-            mlflow.log_artifact(metrics_path)
-
-            cm = confusion_matrix(y_test, y_pred)
-            disp = ConfusionMatrixDisplay(confusion_matrix=cm)
-            fig, ax = plt.subplots(figsize=(6, 6))
-            disp.plot(ax=ax)
-            mlflow.log_figure(fig, "confusion_matrix.png")
-            plt.close(fig)
-
-            # --------------------------------------------------
-            # 6. LOG MODEL & VECTORIZER
-            # --------------------------------------------------
-            logger.info("Starting Artifact Upload...")
-            
-            # Standard MLflow Model log (still keeping this for metadata, even if upload fails on Windows)
-            mlflow.sklearn.log_model(
-                sk_model=clf,
-                artifact_path="model",
-                serialization_format="cloudpickle",
-                pip_requirements=[],
-                metadata={"model_type": "GradientBoostingClassifier"}
-            )
-            
-            # Upload Raw Model Pickle (Backup)
-            if os.path.exists(model_path):
-                mlflow.log_artifact(model_path, artifact_path="model_backup")
-                logger.info("Raw model pickle uploaded.")
-            
-            # Upload Raw Vectorizer Pickle (The Upgrade!)
-            if os.path.exists(vectorizer_path):
-                mlflow.log_artifact(vectorizer_path, artifact_path="model_backup")
-                logger.info("Raw vectorizer pickle uploaded.")
-            else:
-                logger.warning(f"Vectorizer not found at {vectorizer_path}. Did you run feature_engineering?")
-            
-            logger.info("All artifacts uploaded successfully.")
-
-            info_path = 'ml-pipeline-imdb-movies-review/reports/experiment_info.json'
-            with open(info_path, 'w') as f:
-                json.dump({'run_id': run.info.run_id, 'model_path': 'model'}, f, indent=4)
-            
-            logger.info(f"Run ID {run.info.run_id} saved to {info_path}")
-
-        except Exception as e:
-            logger.error(f"Failed during run: {e}")
-            raise
-
-if __name__ == '__main__':
-    main()
+if __name__ == "__main__":
+    contract.cli(main)

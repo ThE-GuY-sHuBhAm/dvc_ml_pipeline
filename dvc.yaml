@@ -1,63 +1,114 @@
+# Local stages only. See ml-pipeline-imdb-movies-review/docs/pipeline.md.
 stages:
   data_ingestion:
     cmd: python ml-pipeline-imdb-movies-review/src/data/data_ingestion.py
     deps:
-    - ml-pipeline-imdb-movies-review/src/data/data_ingestion.py
+      - pipeline_contract.py
+      - dataset_integrity.py
+      - ml-pipeline-imdb-movies-review/src/data/data_ingestion.py
+      - ml-pipeline-imdb-movies-review/data/imdb_dataset.csv
     params:
-    - data_ingestion.test_size
+      - data_ingestion.dataset_kind
+      - data_ingestion.expected_rows
+      - data_ingestion.test_size
+      - data_ingestion.random_state
     outs:
-    - ml-pipeline-imdb-movies-review/data/raw
+      - ml-pipeline-imdb-movies-review/data/local/raw/train.csv
+      - ml-pipeline-imdb-movies-review/data/local/raw/test.csv
+      - ml-pipeline-imdb-movies-review/data/local/raw/split.json
+
   data_preprocessing:
     cmd: python ml-pipeline-imdb-movies-review/src/data/data_preprocessing.py
     deps:
-    - ml-pipeline-imdb-movies-review/data/raw
-    - ml-pipeline-imdb-movies-review/src/data/data_preprocessing.py
-    outs:
-    - ml-pipeline-imdb-movies-review/data/interim
-  feature_engineering:
-    cmd: python 
-      ml-pipeline-imdb-movies-review/src/features/feature_engineering.py
-    deps:
-    - ml-pipeline-imdb-movies-review/data/interim
+      - pipeline_contract.py
+      - ml-pipeline-imdb-movies-review/src/data/data_preprocessing.py
+      - ml-pipeline-imdb-movies-review/data/local/raw/train.csv
+      - ml-pipeline-imdb-movies-review/data/local/raw/test.csv
+      - ml-pipeline-imdb-movies-review/data/local/raw/split.json
+      - review_text/__init__.py
+      - review_text/adapters.py
+      - review_text/normalization.py
+      - review_text/resources.py
+      - review_text/version.py
     params:
-    - feature_engineering.max_features
-    - feature_engineering.ngram_range
+      - data_preprocessing.preprocessing_version
+      - data_preprocessing.nltk_version
     outs:
-    - ml-pipeline-imdb-movies-review/data/processed
-    - ml-pipeline-imdb-movies-review/models/vectorizer.pkl
+      - ml-pipeline-imdb-movies-review/data/local/interim/train_processed.csv
+      - ml-pipeline-imdb-movies-review/data/local/interim/test_processed.csv
+      - ml-pipeline-imdb-movies-review/data/local/interim/preprocessing.json
+
   model_building:
     cmd: python ml-pipeline-imdb-movies-review/src/models/model_building.py
     deps:
-    - ml-pipeline-imdb-movies-review/data/processed
+      - pipeline_contract.py
+      - training_workflow.py
+      - model_manifest.py
+      - sparse_features.py
+      - review_text/__init__.py
+      - review_text/version.py
+      - review_text/adapters.py
+      - review_text/normalization.py
+      - review_text/resources.py
+      - ml-pipeline-imdb-movies-review/src/models/model_building.py
+      - ml-pipeline-imdb-movies-review/data/local/interim/train_processed.csv
+      - ml-pipeline-imdb-movies-review/data/local/interim/preprocessing.json
     params:
-    - model_building.n_estimators
-    - model_building.learning_rate
+      - feature_engineering.max_features
+      - feature_engineering.ngram_range
+      - model_building.n_estimators
+      - model_building.learning_rate
+      - model_building.cv_folds
+      - model_building.random_state
     outs:
-    - ml-pipeline-imdb-movies-review/models/model.pkl
+      - ml-pipeline-imdb-movies-review/models/local/model.pkl
+      - ml-pipeline-imdb-movies-review/models/local/vectorizer.pkl
+      - ml-pipeline-imdb-movies-review/models/local/fit.json
+
+  feature_engineering:
+    cmd: python ml-pipeline-imdb-movies-review/src/features/feature_engineering.py
+    deps:
+      - pipeline_contract.py
+      - sparse_features.py
+      - model_manifest.py
+      - review_text/__init__.py
+      - review_text/version.py
+      - ml-pipeline-imdb-movies-review/src/features/feature_engineering.py
+      - ml-pipeline-imdb-movies-review/data/local/interim/train_processed.csv
+      - ml-pipeline-imdb-movies-review/data/local/interim/test_processed.csv
+      - ml-pipeline-imdb-movies-review/data/local/interim/preprocessing.json
+      - ml-pipeline-imdb-movies-review/models/local/vectorizer.pkl
+      - ml-pipeline-imdb-movies-review/models/local/fit.json
+    params:
+      - feature_engineering.max_features
+      - feature_engineering.ngram_range
+    outs:
+      - ml-pipeline-imdb-movies-review/data/local/processed/train_features.npz
+      - ml-pipeline-imdb-movies-review/data/local/processed/train_labels.csv
+      - ml-pipeline-imdb-movies-review/data/local/processed/test_features.npz
+      - ml-pipeline-imdb-movies-review/data/local/processed/test_labels.csv
+      - ml-pipeline-imdb-movies-review/models/local/features.json
+      - ml-pipeline-imdb-movies-review/models/local/training.json
+
   model_evaluation:
     cmd: python ml-pipeline-imdb-movies-review/src/models/model_evaluation.py
     deps:
-    - ml-pipeline-imdb-movies-review/src/models
-    - ml-pipeline-imdb-movies-review/data/processed
+      - pipeline_contract.py
+      - sparse_features.py
+      - model_manifest.py
+      - review_text/__init__.py
+      - review_text/version.py
+      - ml-pipeline-imdb-movies-review/src/models/model_evaluation.py
+      - ml-pipeline-imdb-movies-review/models/local/model.pkl
+      - ml-pipeline-imdb-movies-review/models/local/vectorizer.pkl
+      - ml-pipeline-imdb-movies-review/models/local/features.json
+      - ml-pipeline-imdb-movies-review/models/local/fit.json
+      - ml-pipeline-imdb-movies-review/models/local/training.json
+      - ml-pipeline-imdb-movies-review/data/local/processed/test_features.npz
+      - ml-pipeline-imdb-movies-review/data/local/processed/test_labels.csv
+    params:
+      - model_evaluation.positive_label
     outs:
-    - ml-pipeline-imdb-movies-review/reports
-  model_registration:
-    cmd: python ml-pipeline-imdb-movies-review/src/models/register_model.py
-    deps:
-    - ml-pipeline-imdb-movies-review/reports/experiment_info.json
-    - ml-pipeline-imdb-movies-review/src/models/register_model.py
-  model_testing:
-    cmd: python tests/test_model.py
-    deps:
-    - tests/test_model.py
-    - ml-pipeline-imdb-movies-review/data/processed/test_tfidf.csv
-    - ml-pipeline-imdb-movies-review/models/vectorizer.pkl
-
-
-# params:
-# - dvclive/params.yaml
-# metrics:
-# - dvclive/metrics.json
-# plots:
-# - dvclive/plots/metrics:
-#     x: step
+      - ml-pipeline-imdb-movies-review/reports/local/metrics.json
+      - ml-pipeline-imdb-movies-review/reports/local/confusion_matrix.json
+      - ml-pipeline-imdb-movies-review/reports/local/candidate.json
