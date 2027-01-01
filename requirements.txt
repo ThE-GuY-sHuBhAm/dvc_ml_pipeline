@@ -121,7 +121,7 @@ murmurhash==1.0.15
 mypy_extensions==1.1.0
 nest-asyncio==1.6.0
 networkx==3.6.1
-nltk==3.9.2
+nltk==3.10.4
 numpy==2.4.1
 nvidia-ml-py==13.590.48
 omegaconf==2.3.0

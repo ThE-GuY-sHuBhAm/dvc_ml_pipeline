@@ -1,0 +1,864 @@
+{
+  "contract": {
+    "scope": "One review string in, one normalized string out. These are token expectations, never sentiment labels. All valid examples apply to the core, repeated calls and both adapters.",
+    "inputs": "Empty or fully filtered text returns ''. Missing arguments and non-strings (including None and numeric NaN) raise TypeError. Handling missing dataset rows or rejecting blank forms belongs outside this interface.",
+    "boundaries": "Lowercase and join surviving tokens with one space. Decode HTML entities. Tags and punctuation, including hyphens and Unicode dashes, separate words. Remove complete HTTP(S) and www URLs before splitting their punctuation.",
+    "contractions": "Recognize whole forms after decoding HTML and before removing punctuation. Treat straight and curly apostrophes alike. Map can't to cannot and keep cannot intact. Treat can not as cannot in simple negatives like 'I can not wait'. Do not expand bare words like cant.",
+    "modals": "Keep the modal and not together in both contracted and written-out negatives. Won't gives will not, wouldn't gives would not, couldn't gives could not and shouldn't gives should not. Negative forms of do and be retain not after auxiliary filtering.",
+    "contrast": "In 'not only ... but ...', 'not just ... but ...' and 'not merely ... but ...', retain not, the focus word and but in order. Keep both neither and nor in paired constructions. Preserve the wording without assigning sentiment.",
+    "filtering": "Apply English NLTK stopword filtering after expansion. Preserve not, no, nor, never, none, neither, without and cannot. Protect the modal and contrast tokens specified above. Drop ordinary stopwords, including do/does/did and forms of be. No ambiguous chat substitutions.",
+    "ambiguity": "Do not infer polarity from phrases like 'cannot wait' or 'cannot recommend enough'. Possessive 's is separated and s filtered. No general expansion for ambiguous 's or 'd is specified.",
+    "numbers": "After entity decoding and URL removal, treat each run of digits (str.isdigit) as a token boundary. Discard the digits without joining neighboring words. Collapse adjacent separators and trim the result.",
+    "morphology": "Use WordNet default noun lemmatization after filtering. Preserve order and duplicates. No verb stemming or part-of-speech model.",
+    "versions": "Compare calls with fixed resource versions and configuration. Resource provisioning, model output and compatibility with historical artifacts are outside this specification."
+  },
+  "cases": [
+    {
+      "id": "basic-lowercase",
+      "category": "basic",
+      "input": "GoOd MOVIE",
+      "expected": "good movie",
+      "reason": "Lowercase mixed case."
+    },
+    {
+      "id": "basic-trim",
+      "category": "basic",
+      "input": "  great film  ",
+      "expected": "great film",
+      "reason": "Trim both ends."
+    },
+    {
+      "id": "basic-spacing",
+      "category": "basic",
+      "input": "great    film\tgreat\ncast",
+      "expected": "great film great cast",
+      "reason": "Collapse runs of spaces, tabs and newlines."
+    },
+    {
+      "id": "basic-punctuation",
+      "category": "basic",
+      "input": "Amazing!!! Really???",
+      "expected": "amazing really",
+      "reason": "Discard repeated terminal punctuation."
+    },
+    {
+      "id": "basic-function-words",
+      "category": "basic",
+      "input": "The film was a hit.",
+      "expected": "film hit",
+      "reason": "Filter ordinary English stopwords."
+    },
+    {
+      "id": "basic-duplicates",
+      "category": "basic",
+      "input": "Good good GOOD",
+      "expected": "good good good",
+      "reason": "Keep repeated words in sequence."
+    },
+    {
+      "id": "negation-not",
+      "category": "negation",
+      "input": "The movie was NOT good.",
+      "expected": "movie not good",
+      "reason": "Keep not after removing the auxiliary."
+    },
+    {
+      "id": "negation-no",
+      "category": "negation",
+      "input": "No plot.",
+      "expected": "no plot",
+      "reason": "Keep no as a separate token."
+    },
+    {
+      "id": "negation-nor",
+      "category": "negation",
+      "input": "No plot nor charm.",
+      "expected": "no plot nor charm",
+      "reason": "Preserve the second negative connector."
+    },
+    {
+      "id": "negation-never",
+      "category": "negation",
+      "input": "Never dull.",
+      "expected": "never dull",
+      "reason": "Retain never regardless of the adjective."
+    },
+    {
+      "id": "negation-none",
+      "category": "negation",
+      "input": "None of the actors.",
+      "expected": "none actor",
+      "reason": "Keep none across stopword removal and lemmatization."
+    },
+    {
+      "id": "negation-neither",
+      "category": "negation",
+      "input": "Neither good nor bad",
+      "expected": "neither good nor bad",
+      "reason": "Keep both members of the paired construction."
+    },
+    {
+      "id": "negation-without",
+      "category": "negation",
+      "input": "Without a doubt.",
+      "expected": "without doubt",
+      "reason": "Preserve without even in an idiom."
+    },
+    {
+      "id": "negation-not-only",
+      "category": "negation",
+      "input": "Not only good but excellent",
+      "expected": "not only good but excellent",
+      "reason": "Keep only and but so the full contrast survives stopword filtering."
+    },
+    {
+      "id": "negation-not-just",
+      "category": "negation",
+      "input": "Not just good but excellent.",
+      "expected": "not just good but excellent",
+      "reason": "Preserve just and but as part of the same construction."
+    },
+    {
+      "id": "negation-not-merely",
+      "category": "negation",
+      "input": "Not merely entertaining but unforgettable.",
+      "expected": "not merely entertaining but unforgettable",
+      "reason": "Retain the focus word merely and the contrasting clause."
+    },
+    {
+      "id": "negation-not-only-visual",
+      "category": "negation",
+      "input": "Not only enjoyable but visually stunning.",
+      "expected": "not only enjoyable but visually stunning",
+      "reason": "Keep only and but along with the modifier visually."
+    },
+    {
+      "id": "negation-neither-period",
+      "category": "negation",
+      "input": "Neither good nor bad.",
+      "expected": "neither good nor bad",
+      "reason": "Terminal punctuation must not change the paired neither and nor tokens."
+    },
+    {
+      "id": "negation-double",
+      "category": "negation",
+      "input": "Not without charm.",
+      "expected": "not without charm",
+      "reason": "Do not cancel two negation tokens."
+    },
+    {
+      "id": "negation-explicit",
+      "category": "negation",
+      "input": "I do not recommend it.",
+      "expected": "not recommend",
+      "reason": "The expanded phrase and contraction must agree."
+    },
+    {
+      "id": "contractions-dont",
+      "category": "contractions",
+      "input": "don't recommend.",
+      "expected": "not recommend",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-dont-curly",
+      "category": "contractions",
+      "input": "don’t recommend.",
+      "expected": "not recommend",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-didnt",
+      "category": "contractions",
+      "input": "didn't enjoy.",
+      "expected": "not enjoy",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-didnt-curly",
+      "category": "contractions",
+      "input": "didn’t enjoy.",
+      "expected": "not enjoy",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-doesnt",
+      "category": "contractions",
+      "input": "doesn't work.",
+      "expected": "not work",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-doesnt-curly",
+      "category": "contractions",
+      "input": "doesn’t work.",
+      "expected": "not work",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-isnt",
+      "category": "contractions",
+      "input": "isn't funny.",
+      "expected": "not funny",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-isnt-curly",
+      "category": "contractions",
+      "input": "isn’t funny.",
+      "expected": "not funny",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-wasnt",
+      "category": "contractions",
+      "input": "wasn't bad.",
+      "expected": "not bad",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-wasnt-curly",
+      "category": "contractions",
+      "input": "wasn’t bad.",
+      "expected": "not bad",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-werent",
+      "category": "contractions",
+      "input": "weren't great.",
+      "expected": "not great",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-werent-curly",
+      "category": "contractions",
+      "input": "weren’t great.",
+      "expected": "not great",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-arent",
+      "category": "contractions",
+      "input": "aren't good.",
+      "expected": "not good",
+      "reason": "Retain not after dropping the auxiliary."
+    },
+    {
+      "id": "contractions-arent-curly",
+      "category": "contractions",
+      "input": "aren’t good.",
+      "expected": "not good",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-cant",
+      "category": "contractions",
+      "input": "can't wait.",
+      "expected": "cannot wait",
+      "reason": "Preserve cannot in the phrase cannot wait."
+    },
+    {
+      "id": "contractions-cant-curly",
+      "category": "contractions",
+      "input": "can’t wait.",
+      "expected": "cannot wait",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-cannot",
+      "category": "contractions",
+      "input": "cannot wait.",
+      "expected": "cannot wait",
+      "reason": "Keep the single token cannot even when already written out."
+    },
+    {
+      "id": "contractions-cant-wait",
+      "category": "contractions",
+      "input": "can't wait",
+      "expected": "cannot wait",
+      "reason": "Preserve the modal in an expression of anticipation."
+    },
+    {
+      "id": "contractions-cant-wait-curly",
+      "category": "contractions",
+      "input": "can’t wait",
+      "expected": "cannot wait",
+      "reason": "A curly apostrophe must not change the modal."
+    },
+    {
+      "id": "contractions-cannot-wait",
+      "category": "contractions",
+      "input": "cannot wait",
+      "expected": "cannot wait",
+      "reason": "The written-out form matches the contraction."
+    },
+    {
+      "id": "contractions-cant-recommend",
+      "category": "contractions",
+      "input": "can't recommend",
+      "expected": "cannot recommend",
+      "reason": "Keep the same modal with a different predicate."
+    },
+    {
+      "id": "contractions-cant-recommend-curly",
+      "category": "contractions",
+      "input": "can’t recommend",
+      "expected": "cannot recommend",
+      "reason": "Preserve cannot with a curly apostrophe before recommend."
+    },
+    {
+      "id": "contractions-cannot-recommend",
+      "category": "contractions",
+      "input": "cannot recommend",
+      "expected": "cannot recommend",
+      "reason": "Never reduce written cannot to not."
+    },
+    {
+      "id": "contractions-recommend-context",
+      "category": "contractions",
+      "input": "I can't recommend this movie.",
+      "expected": "cannot recommend movie",
+      "reason": "Keep the wording of a recommendation without inferring a label."
+    },
+    {
+      "id": "contractions-recommend-enough",
+      "category": "contractions",
+      "input": "I can't recommend this movie enough.",
+      "expected": "cannot recommend movie enough",
+      "reason": "The same contraction occurs in a different idiom. Preserve enough."
+    },
+    {
+      "id": "contractions-wait-sequel",
+      "category": "contractions",
+      "input": "I can't wait for the sequel.",
+      "expected": "cannot wait sequel",
+      "reason": "Preserve the anticipation phrase and its object."
+    },
+    {
+      "id": "contractions-wont",
+      "category": "contractions",
+      "input": "won't return.",
+      "expected": "will not return",
+      "reason": "Recover the irregular modal will and retain not."
+    },
+    {
+      "id": "contractions-wont-curly",
+      "category": "contractions",
+      "input": "won’t return.",
+      "expected": "will not return",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-shouldnt",
+      "category": "contractions",
+      "input": "shouldn't watch.",
+      "expected": "should not watch",
+      "reason": "Keep should alongside not to retain the modal meaning."
+    },
+    {
+      "id": "contractions-shouldnt-curly",
+      "category": "contractions",
+      "input": "shouldn’t watch.",
+      "expected": "should not watch",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-wouldnt",
+      "category": "contractions",
+      "input": "wouldn't recommend.",
+      "expected": "would not recommend",
+      "reason": "Retain both the modal and not."
+    },
+    {
+      "id": "contractions-wouldnt-curly",
+      "category": "contractions",
+      "input": "wouldn’t recommend.",
+      "expected": "would not recommend",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-couldnt",
+      "category": "contractions",
+      "input": "couldn't finish.",
+      "expected": "could not finish",
+      "reason": "Retain both the modal and not."
+    },
+    {
+      "id": "contractions-couldnt-curly",
+      "category": "contractions",
+      "input": "couldn’t finish.",
+      "expected": "could not finish",
+      "reason": "U+2019 must give the same tokens as an ASCII apostrophe."
+    },
+    {
+      "id": "contractions-will-not",
+      "category": "contractions",
+      "input": "will not return.",
+      "expected": "will not return",
+      "reason": "Keep will in the written-out equivalent of won't."
+    },
+    {
+      "id": "contractions-should-not",
+      "category": "contractions",
+      "input": "should not watch.",
+      "expected": "should not watch",
+      "reason": "Keep should in the written-out equivalent of shouldn't."
+    },
+    {
+      "id": "contractions-would-not",
+      "category": "contractions",
+      "input": "would not recommend.",
+      "expected": "would not recommend",
+      "reason": "Match the recommendation with wouldn't."
+    },
+    {
+      "id": "contractions-could-not",
+      "category": "contractions",
+      "input": "could not finish.",
+      "expected": "could not finish",
+      "reason": "Match the expression of ability with couldn't."
+    },
+    {
+      "id": "contractions-mixed-case",
+      "category": "contractions",
+      "input": "I DIDN'T, and I CAN’T!",
+      "expected": "not cannot",
+      "reason": "Distinguish the negatives of did and can even in uppercase."
+    },
+    {
+      "id": "contractions-open-quote",
+      "category": "contractions",
+      "input": "isn‘t bad",
+      "expected": "not bad",
+      "reason": "Handle U+2018 used as an apostrophe."
+    },
+    {
+      "id": "contractions-expanded",
+      "category": "contractions",
+      "input": "I can not wait.",
+      "expected": "cannot wait",
+      "reason": "Use cannot for the simple two-word negative can not in this phrase."
+    },
+    {
+      "id": "contractions-boundary",
+      "category": "contractions",
+      "input": "xcannot cannotx",
+      "expected": "xcannot cannotx",
+      "reason": "Synthetic tokens guard both boundaries of cannot."
+    },
+    {
+      "id": "contractions-bare-words",
+      "category": "contractions",
+      "input": "cant wont scant notebook",
+      "expected": "cant wont scant notebook",
+      "reason": "Avoid expanding unpunctuated words or fragments of other words."
+    },
+    {
+      "id": "contractions-adjacent",
+      "category": "contractions",
+      "input": "(Don't!)",
+      "expected": "not",
+      "reason": "Surrounding punctuation must not prevent recognition."
+    },
+    {
+      "id": "ordinary_words-time",
+      "category": "ordinary_words",
+      "input": "A waste of time.",
+      "expected": "waste time",
+      "reason": "TIME must never introduce Tears In My Eyes or any of its tokens."
+    },
+    {
+      "id": "ordinary_words-kiss",
+      "category": "ordinary_words",
+      "input": "A perfect kiss.",
+      "expected": "perfect kiss",
+      "reason": "KISS is a word in the review, not an instruction."
+    },
+    {
+      "id": "ordinary_words-mid",
+      "category": "ordinary_words",
+      "input": "A mid movie.",
+      "expected": "mid movie",
+      "reason": "Do not rewrite MID as mediocre."
+    },
+    {
+      "id": "ordinary_words-good",
+      "category": "ordinary_words",
+      "input": "Good.",
+      "expected": "good",
+      "reason": "Retain the adjective."
+    },
+    {
+      "id": "ordinary_words-movie",
+      "category": "ordinary_words",
+      "input": "Movie!",
+      "expected": "movie",
+      "reason": "Retain the subject."
+    },
+    {
+      "id": "ordinary_words-love",
+      "category": "ordinary_words",
+      "input": "I love it.",
+      "expected": "love",
+      "reason": "Keep love unchanged."
+    },
+    {
+      "id": "ordinary_words-loss",
+      "category": "ordinary_words",
+      "input": "A tragic loss.",
+      "expected": "tragic loss",
+      "reason": "Preserve loss as an ordinary noun."
+    },
+    {
+      "id": "ordinary_words-win",
+      "category": "ordinary_words",
+      "input": "A big win.",
+      "expected": "big win",
+      "reason": "Keep win in context."
+    },
+    {
+      "id": "ordinary_words-uppercase",
+      "category": "ordinary_words",
+      "input": "TIME KISS MID GOOD MOVIE LOVE LOSS WIN",
+      "expected": "time kiss mid good movie love loss win",
+      "reason": "Uppercase does not imply chat shorthand."
+    },
+    {
+      "id": "ordinary_words-initials",
+      "category": "ordinary_words",
+      "input": "W and L",
+      "expected": "w l",
+      "reason": "Do not infer win or loss from ambiguous initials."
+    },
+    {
+      "id": "html_urls-tags",
+      "category": "html_urls",
+      "input": "<div class=\"review\"><b>Great</b> film!</div>",
+      "expected": "great film",
+      "reason": "Remove nested tags and their attributes."
+    },
+    {
+      "id": "html_urls-between",
+      "category": "html_urls",
+      "input": "good<br/>movie",
+      "expected": "good movie",
+      "reason": "A line break separates adjacent words."
+    },
+    {
+      "id": "html_urls-inline",
+      "category": "html_urls",
+      "input": "great<i>film</i>indeed",
+      "expected": "great film indeed",
+      "reason": "Both tag edges act as boundaries."
+    },
+    {
+      "id": "html_urls-entities",
+      "category": "html_urls",
+      "input": "Rock&amp;roll&nbsp;movie",
+      "expected": "rock roll movie",
+      "reason": "Decode ampersand and nonbreaking space without leaving entity names."
+    },
+    {
+      "id": "html_urls-named-apostrophe",
+      "category": "html_urls",
+      "input": "It isn&rsquo;t bad.",
+      "expected": "not bad",
+      "reason": "Decode the named right quote before recognizing the contraction."
+    },
+    {
+      "id": "html_urls-decimal-apostrophe",
+      "category": "html_urls",
+      "input": "I didn&#8217;t enjoy it.",
+      "expected": "not enjoy",
+      "reason": "Decode the decimal Unicode right quote."
+    },
+    {
+      "id": "html_urls-hex-apostrophe",
+      "category": "html_urls",
+      "input": "can&#x2019;t wait",
+      "expected": "cannot wait",
+      "reason": "Decode the numeric entity before splitting on digits or expanding the contraction."
+    },
+    {
+      "id": "html_urls-ascii-apostrophe",
+      "category": "html_urls",
+      "input": "Don&#39;t panic.",
+      "expected": "not panic",
+      "reason": "An encoded ASCII apostrophe also belongs to the contraction."
+    },
+    {
+      "id": "html_urls-https",
+      "category": "html_urls",
+      "input": "Great https://example.test/a-b?q=movie&n=2#end film",
+      "expected": "great film",
+      "reason": "Drop the scheme, host, path, query and fragment."
+    },
+    {
+      "id": "html_urls-http",
+      "category": "html_urls",
+      "input": "Watch http://example.test/trailer now!",
+      "expected": "watch",
+      "reason": "Remove the full URL and the stopword now."
+    },
+    {
+      "id": "html_urls-www",
+      "category": "html_urls",
+      "input": "www.example.test/film good movie",
+      "expected": "good movie",
+      "reason": "Strip a www link without a scheme."
+    },
+    {
+      "id": "html_urls-link",
+      "category": "html_urls",
+      "input": "<a href=\"https://example.test\">Watch</a> this movie.",
+      "expected": "watch movie",
+      "reason": "Keep visible link text and discard the target."
+    },
+    {
+      "id": "numbers_punctuation-rating",
+      "category": "numbers_punctuation",
+      "input": "Great 2024 movie, 10/10.",
+      "expected": "great movie",
+      "reason": "Remove the year and rating."
+    },
+    {
+      "id": "numbers_punctuation-embedded",
+      "category": "numbers_punctuation",
+      "input": "Film2go",
+      "expected": "film go",
+      "reason": "Keep the two words separated when removing the digit."
+    },
+    {
+      "id": "numbers_punctuation-year",
+      "category": "numbers_punctuation",
+      "input": "Movie 2024",
+      "expected": "movie",
+      "reason": "Discard a standalone year and trim the trailing space."
+    },
+    {
+      "id": "numbers_punctuation-embedded-year",
+      "category": "numbers_punctuation",
+      "input": "Movie2024Review",
+      "expected": "movie review",
+      "reason": "A run of digits between words forms a single boundary."
+    },
+    {
+      "id": "numbers_punctuation-multiple-runs",
+      "category": "numbers_punctuation",
+      "input": "Act2Scene10Finale",
+      "expected": "act scene finale",
+      "reason": "Each numeric run separates its own pair of words."
+    },
+    {
+      "id": "numbers_punctuation-numeric-edges",
+      "category": "numbers_punctuation",
+      "input": "2024Movie3",
+      "expected": "movie",
+      "reason": "Leading and trailing digits leave no surrounding spaces."
+    },
+    {
+      "id": "numbers_punctuation-unicode-digits",
+      "category": "numbers_punctuation",
+      "input": "Movie２０２４Review",
+      "expected": "movie review",
+      "reason": "Fullwidth digits also separate adjacent words."
+    },
+    {
+      "id": "numbers_punctuation-adjacent-separators",
+      "category": "numbers_punctuation",
+      "input": "Movie2.0--Review",
+      "expected": "movie review",
+      "reason": "Adjacent numeric and punctuation boundaries collapse to one space."
+    },
+    {
+      "id": "numbers_punctuation-digits",
+      "category": "numbers_punctuation",
+      "input": "123 45.6",
+      "expected": "",
+      "reason": "A numeric-only review can become empty."
+    },
+    {
+      "id": "numbers_punctuation-apostrophe",
+      "category": "numbers_punctuation",
+      "input": "The director's cut",
+      "expected": "director cut",
+      "reason": "Separate possessive s and drop it as a stopword."
+    },
+    {
+      "id": "numbers_punctuation-hyphen",
+      "category": "numbers_punctuation",
+      "input": "A slow-paced film",
+      "expected": "slow paced film",
+      "reason": "Hyphens separate words."
+    },
+    {
+      "id": "numbers_punctuation-unicode",
+      "category": "numbers_punctuation",
+      "input": "“Good”—movie…really！",
+      "expected": "good movie really",
+      "reason": "Treat Unicode quotes, dash, ellipsis and fullwidth punctuation as boundaries."
+    },
+    {
+      "id": "numbers_punctuation-mixed",
+      "category": "numbers_punctuation",
+      "input": "great?!...plot///bad:cast",
+      "expected": "great plot bad cast",
+      "reason": "Repeated mixed punctuation must not join neighboring tokens."
+    },
+    {
+      "id": "lemmatization-singular",
+      "category": "lemmatization",
+      "input": "movie actor scene",
+      "expected": "movie actor scene",
+      "reason": "Leave singular nouns intact."
+    },
+    {
+      "id": "lemmatization-regular",
+      "category": "lemmatization",
+      "input": "movies actors scenes",
+      "expected": "movie actor scene",
+      "reason": "Reduce common regular plurals."
+    },
+    {
+      "id": "lemmatization-irregular",
+      "category": "lemmatization",
+      "input": "Children and mice",
+      "expected": "child mouse",
+      "reason": "Use WordNet noun exceptions for irregular plurals."
+    },
+    {
+      "id": "lemmatization-noun-only",
+      "category": "lemmatization",
+      "input": "Running films",
+      "expected": "running film",
+      "reason": "Do not force verbs to their stems."
+    },
+    {
+      "id": "lemmatization-duplicates",
+      "category": "lemmatization",
+      "input": "Films film films",
+      "expected": "film film film",
+      "reason": "Keep duplicates after lemmatization."
+    },
+    {
+      "id": "input_validation-empty",
+      "category": "input_validation",
+      "input": "",
+      "expected": "",
+      "reason": "An empty string is valid."
+    },
+    {
+      "id": "input_validation-whitespace",
+      "category": "input_validation",
+      "input": " \n\t  ",
+      "expected": "",
+      "reason": "Whitespace-only input is valid."
+    },
+    {
+      "id": "input_validation-punctuation",
+      "category": "input_validation",
+      "input": "?!...—!!!",
+      "expected": "",
+      "reason": "Punctuation-only input is valid."
+    },
+    {
+      "id": "input_validation-filtered",
+      "category": "input_validation",
+      "input": "The and of a",
+      "expected": "",
+      "reason": "All tokens can be stopwords."
+    },
+    {
+      "id": "input_validation-missing",
+      "category": "input_validation",
+      "invalid_input": "omitted",
+      "raises": "TypeError",
+      "reason": "A missing argument is not a blank review."
+    },
+    {
+      "id": "input_validation-null",
+      "category": "input_validation",
+      "invalid_input": "none",
+      "raises": "TypeError",
+      "reason": "Reject None instead of producing the negation token none."
+    },
+    {
+      "id": "input_validation-nan",
+      "category": "input_validation",
+      "invalid_input": "nan",
+      "raises": "TypeError",
+      "reason": "Reject floating-point NaN instead of converting it to nan."
+    },
+    {
+      "id": "input_validation-integer",
+      "category": "input_validation",
+      "invalid_input": "integer",
+      "raises": "TypeError",
+      "reason": "Do not silently erase a numeric input."
+    },
+    {
+      "id": "input_validation-boolean",
+      "category": "input_validation",
+      "invalid_input": "boolean",
+      "raises": "TypeError",
+      "reason": "Do not stringify a truth value."
+    },
+    {
+      "id": "input_validation-bytes",
+      "category": "input_validation",
+      "invalid_input": "bytes",
+      "raises": "TypeError",
+      "reason": "Require a decoded string."
+    },
+    {
+      "id": "input_validation-list",
+      "category": "input_validation",
+      "invalid_input": "list",
+      "raises": "TypeError",
+      "reason": "Reject a collection even if it contains strings."
+    },
+    {
+      "id": "input_validation-mapping",
+      "category": "input_validation",
+      "invalid_input": "mapping",
+      "raises": "TypeError",
+      "reason": "Do not extract a review field implicitly."
+    },
+    {
+      "id": "determinism-repeated",
+      "category": "determinism",
+      "input": "Not bad, not bad!",
+      "expected": "not bad not bad",
+      "reason": "Repeated calls must preserve multiplicity and order."
+    },
+    {
+      "id": "determinism-interleaved",
+      "category": "determinism",
+      "input": "<b>Films</b> aren’t good.",
+      "expected": "film not good",
+      "reason": "Other reviews must not change this result under fixed resources."
+    },
+    {
+      "id": "parity-mixed",
+      "category": "parity",
+      "input": "<p>I DIDN&rsquo;T love these movies!</p> 2/10",
+      "expected": "not love movie",
+      "reason": "Compare decoded contractions, plurals and ratings across both adapters."
+    },
+    {
+      "id": "parity-time",
+      "category": "parity",
+      "input": "It wasn’t a waste of TIME.",
+      "expected": "not waste time",
+      "reason": "Combine negation and the ordinary TIME token across both adapters."
+    },
+    {
+      "id": "parity-empty",
+      "category": "parity",
+      "input": "<br>!!! 123",
+      "expected": "",
+      "reason": "Both paths must agree even when no tokens survive."
+    }
+  ]
+}
