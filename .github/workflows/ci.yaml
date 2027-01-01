@@ -1,84 +1,105 @@
-name: CI Pipeline
+name: Verification
 
-on: push
+"on":
+  push:
+    branches: [master, engineering/preprocessing-v2]
+  pull_request:
+    branches: [master, engineering/preprocessing-v2]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  project-testing:
-    runs-on: ubuntu-latest
-
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v3
-
-      - name: Setup Python
-        uses: actions/setup-python@v4
+      - name: Check out source without retaining credentials
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3
         with:
-          python-version: '3.11'
-
-      - name: Cache pip dependencies
-        uses: actions/cache@v3
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Select Python 3.11.9
+        uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c # v4
         with:
-          path: ~/.cache/pip
-          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
-          restore-keys: |
-            ${{ runner.os }}-pip-
+          python-version: '3.11.9'
 
-      - name: Install dependencies
+      - name: Verify build inputs and install locked wheels
         run: |
-          pip install -r requirements.txt
+          set -euo pipefail
+          python -I -c 'import sys; sys.exit(sys.version_info[:3] != (3, 11, 9))'
+          git --no-optional-locks rev-parse --verify HEAD >/dev/null
+          test -f Dockerfile
+          test ! -e Dockerfile.dockerignore
+          test ! -L Dockerfile.dockerignore
+          sha256sum --strict --check - <<'FILES'
+          34276b29c63a3ff124abf0dec4b2df67658628afc8136b1d259a3de79e9aa9ed  Dockerfile
+          9a24aef1eb7521ff2d5ff2d15eba60c9c3d156f8c7a2cd588ab094120f639e39  .dockerignore
+          9593ee3d852b36aa34464f43bdca694a8500cd81696964a833f4ddab17d648f0  flask_app/requirements-linux.lock
+          FILES
+          inputs="$RUNNER_TEMP/wp10-inputs"
+          mkdir "$inputs" "$inputs/wheels" "$inputs/corpora"
+          python -I -m venv "$RUNNER_TEMP/verify"
+          py="$RUNNER_TEMP/verify/bin/python"
+          "$py" -I -m pip --isolated download --disable-pip-version-check --no-cache-dir \
+            --no-deps --only-binary=:all: --require-hashes -r flask_app/requirements-linux.lock -d "$inputs/wheels"
+          "$py" -I -m pip --isolated install --no-index --no-cache-dir --only-binary=:all: \
+            --require-hashes --find-links="$inputs/wheels" -r flask_app/requirements-linux.lock
+          "$py" -I -m pip check
+          echo "$RUNNER_TEMP/verify/bin" >> "$GITHUB_PATH"
 
-      - name: Pull data from DVC remote
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: ap-south-2
-        run: |
-          dvc pull
+      - name: Enforce workflow policy
+        run: python -B -m tests.ci_verification policy
 
-      - name: Run DVC pipeline
-        env:
-          DAGSHUB_PAT: ${{ secrets.DAGSHUB_PAT }}
-          MLFLOW_TRACKING_USERNAME: "ThE-GuY-sHuBhAm"
-          MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_PAT }}
+      - name: Verify English corpus inputs
         run: |
-          dvc repro
+          set -euo pipefail
+          cd "$RUNNER_TEMP/wp10-inputs/corpora"
+          for corpus in stopwords wordnet; do
+            curl --fail --silent --show-error --retry 3 --proto '=https' \
+              -o "$corpus.zip" "https://raw.githubusercontent.com/nltk/nltk_data/gh-pages/packages/corpora/$corpus.zip"
+          done
+          sha256sum --strict --check - <<'CORPORA'
+          48c0e52d8b52546e827f53761fb30300c0ab94f70660d28bd65ba0a86270946b  stopwords.zip
+          cbda5ea6eef7f36a97a43d4a75f85e07fccbb4f23657d27b4ccbc93e2646ab59  wordnet.zip
+          CORPORA
+          echo "NLTK_DATA=$RUNNER_TEMP/wp10-inputs" >> "$GITHUB_ENV"
 
-      - name: Run model tests
-        env:
-          DAGSHUB_PAT: ${{ secrets.DAGSHUB_PAT }}
-          MLFLOW_TRACKING_USERNAME: "ThE-GuY-sHuBhAm"
-          MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_PAT }}
-        run: |
-          python -m unittest tests/test_model.py
+      - name: Run synthetic regressions and Flask serving checks
+        run: python -B -m tests.ci_verification regression
 
-      - name: Promote Model to Production
-        if: success() 
+      - name: Check the frontend in local Chromium
+        run: |
+          set -euo pipefail
+          for bin in "$RUNNER_TOOL_CACHE"/node/{24,22}.*/x64/bin; do
+            if [[ -x "$bin/node" ]]; then
+              export PATH="$bin:$PATH"
+              break
+            fi
+          done
+          node -e 'if (typeof WebSocket !== "function") process.exit(1)'
+          FRONTEND_CHROME="$(command -v google-chrome || command -v chromium)"
+          export FRONTEND_CHROME
+          python -B -m tests.ci_verification frontend
+
+      - name: Build the local verification image
+        run: |
+          set -euo pipefail
+          epoch="$(git show -s --format=%ct HEAD)"
+          docker buildx build --platform linux/amd64 --network none --provenance=false \
+            --build-arg "SOURCE_DATE_EPOCH=$epoch" --build-context "wp10inputs=$RUNNER_TEMP/wp10-inputs" \
+            --output type=docker,rewrite-timestamp=true -t imdb-serving:ci .
+
+      - name: Verify image contents, health and candidate rejection
         env:
-          DAGSHUB_PAT: ${{ secrets.DAGSHUB_PAT }}
-          MLFLOW_TRACKING_USERNAME: "ThE-GuY-sHuBhAm"
-          MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_PAT }}
-        run: |
-          python ml-pipeline-imdb-movies-review/src/models/promote_model.py
-      - name: Run Flask app tests 
-        env:
-          DAGSHUB_PAT: ${{ secrets.DAGSHUB_PAT }}
-          MLFLOW_TRACKING_USERNAME: "ThE-GuY-sHuBhAm"
-          MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_PAT }}
-        run : |
-          python -m unittest tests/test_model.py
-          python -m unittest tests/test_flask_app.py
-      - name: Login to Docker Hub
-        if: success()
-        uses: docker/login-action@v2
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-      - name: Build Docker Image
-        if: success()
-        run: |
-          docker build -t ${{ secrets.DOCKER_HUB_USERNAME }}/imdb-movies-review:latest .
-      - name: Push Docker Image to Docker Hub
-        if: success()
-        run: |
-          docker push ${{ secrets.DOCKER_HUB_USERNAME }}/imdb-movies-review:latest
-      
+          WP10_CONTEXT: default
+          WP10_IMAGE: imdb-serving:ci
+        run: python -B -m tests.ci_verification container
